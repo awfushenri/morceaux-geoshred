@@ -152,6 +152,7 @@
   .help code { font: 0.85em ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink); background: var(--bg); padding: 1px 5px; border-radius: 4px; }
   .help ul { margin: 6px 0; padding-left: 18px; }
   .stepper output.lvl-out { min-width: 170px; }
+  .lvl-hint { font-size: 0.8rem; color: var(--muted); }
   .bars { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--muted); }
   .bars input { width: 64px; }
   .btn.hot { background: var(--dot); border-color: var(--dot); color: var(--dot-ink); }
@@ -200,6 +201,7 @@
         <button class="btn" id="lvl-up" type="button" aria-label="Niveau plus complet">+</button>
       </span>
       <label class="chip"><input type="checkbox" id="opt-autolvl"><span>Auto</span></label>
+      <span class="lvl-hint" id="lvl-hint"></span>
     </div>
     <div class="group">
       <span class="group-label">Tempo</span>
@@ -1084,6 +1086,9 @@ mesure: 4/4
   function renderLevel() {
     const lv = levels(), L = curLevel();
     $("lvl-out").textContent = `${L + 1}/${lv.length} · ${lv[L].name}`;
+    // Les niveaux simplifiés cachent des notes : on dit combien, pour qu'on ne les croie pas perdues.
+    const all = lv[lv.length - 1].notes.length, k = lv[L].notes.length;
+    $("lvl-hint").textContent = k < all ? `${k} notes sur ${all} à jouer · les autres, en pointillé, sont jouées pour toi` : "";
     $("lvl-down").disabled = L === 0;
     $("lvl-up").disabled = L === lv.length - 1;
   }
@@ -1557,9 +1562,13 @@ mesure: 4/4
       const res = run && run.res.get(n);
       let fill = inRange.has(n) ? colors["--bar"] : colors["--bar-dim"], ink = colors["--surface"];
       if (inRange.has(n) && !playSet.has(n)) {
-        // Note masquée par le niveau : un simple contour, jouée par l'app.
-        ctx.strokeStyle = colors["--bar"]; ctx.lineWidth = 1; ctx.globalAlpha = 0.6;
-        rr(ctx, x, y - 4, Math.max(6, w), 8, 4); ctx.stroke(); ctx.globalAlpha = 1;
+        // Note masquée par le niveau : un contour en pointillé avec son nom, jouée par l'app.
+        ctx.strokeStyle = colors["--bar"]; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]);
+        rr(ctx, x, y - 7, Math.max(6, w), 14, 5); ctx.stroke(); ctx.setLineDash([]);
+        if (w > 28) {
+          ctx.fillStyle = colors["--muted"]; ctx.font = "600 10px Inter, sans-serif";
+          ctx.fillText(n.label, x + 6, y + 0.5);
+        }
         prevN = n; continue;
       }
       const tg = curNote === n;
