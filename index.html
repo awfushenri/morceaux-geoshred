@@ -108,6 +108,7 @@
   .score { font-size: 0.9rem; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
   .score b { color: var(--ink); }
   canvas#roll { width: 100%; height: 170px; display: block; border-radius: 12px; background: var(--bg); touch-action: none; }
+  canvas#roll.tall { height: 250px; }
   .grid-box { width: 100%; display: flex; justify-content: center; }
   .grid-box svg { width: 100%; max-width: 720px; height: auto; display: block; touch-action: none; user-select: none; }
   .grid-box svg rect.cell { cursor: pointer; }
@@ -162,6 +163,7 @@
   @media (max-width: 560px) {
     .big { font-size: 1.6rem; }
     canvas#roll { height: 140px; }
+    canvas#roll.tall { height: 200px; }
     .hint { display: none; }
   }
 </style>
@@ -351,7 +353,8 @@
         <li>Durées : <code>r</code> ronde, <code>b</code> blanche, <code>n</code> noire, <code>c</code> croche, <code>dc</code> double croche, un point pour pointer : <code>Mi:n.</code></li>
         <li>Altérations : <code>Fa#</code>, <code>Sib</code>, <code>Mi#</code>. Silence : <code>-:n</code>. Note liée : <code>_:b</code> prolonge la précédente.</li>
         <li>Expression : <code>Ré~</code> vibrato, <code>/Si</code> glissé depuis la note précédente.</li>
-        <li>Barre de mesure : <code>|</code>. Accord d'accompagnement : <code>{Sol}</code>, <code>{Mim}</code>, <code>{Ré7}</code>.</li>
+        <li>Accord à jouer : les notes reliées par <code>+</code>, du grave à l'aigu, durée à la fin : <code>Ré3+Fa3+La3:b</code>.</li>
+        <li>Barre de mesure : <code>|</code>. Accord d'accompagnement (joué par l'app) : <code>{Sol}</code>, <code>{Mim}</code>, <code>{Ré7}</code>.</li>
       </ul>
     </div>
   </details>
@@ -423,9 +426,14 @@ mesure: 4/4
     return { label: s.trim(), midis: q.map((x) => base + x) };
   }
 
+  // Octave d'une note écrite sans octave : la plus proche de la précédente (vers l'aigu à égalité).
+  function nearOct(prevMidi, pc) {
+    const midi = prevMidi - pcOf(prevMidi) + pc;
+    return [midi - 12, midi, midi + 12].reduce((a, b) => (Math.abs(b - prevMidi) < Math.abs(a - prevMidi) || (Math.abs(b - prevMidi) === Math.abs(a - prevMidi) && b > a)) ? b : a);
+  }
   function parseSong(text) {
     const song = { title: "Sans titre", composer: "", bpm: 90, beats: 4, pickup: 0, notes: [], chords: [], phrases: [], errors: [], text };
-    let t = 0, prevMidi = null, lastDur = 1, bar = 1, barStart = 0, firstBar = true, phrase = -1;
+    let t = 0, prevMidi = null, chordLow = null, lastDur = 1, bar = 1, barStart = 0, firstBar = true, phrase = -1;
     const closeBar = (lineNo) => {
       const len = t - barStart;
       if (len > 1e-6) {
@@ -458,21 +466,40 @@ mesure: 4/4
           if (c) song.chords.push({ start: t, ...c }); else song.errors.push(`Ligne ${li + 1} : accord inconnu « ${m[1]} »`);
           continue;
         }
+        // Accord joué : notes reliées par « + », du grave à l'aigu (Ré3+Fa3+La3:n).
+        if (tok.includes("+")) {
+          const ms = tok.split("+").map((x) => x.match(NOTE_RE));
+          if (ms.length > 1 && ms.every(Boolean)) {
+            let ref = chordLow ?? prevMidi;               // un accord se place par rapport à la basse du précédent
+            const made = ms.map((mm, k) => {
+              const base = mm[2].toLowerCase(), pc = pcOf(PC[base] + accVal(mm[3]));
+              let midi;
+              if (mm[4] !== undefined) midi = 12 * (parseInt(mm[4], 10) + 2) + PC[base] + accVal(mm[3]);
+              else if (k === 0) midi = ref === null ? 60 + pc : nearOct(ref, pc);
+              else { midi = ref - pcOf(ref) + pc; while (midi <= ref) midi += 12; }   // au-dessus de la note d'avant
+              ref = midi;
+              return { mm, base, midi };
+            });
+            const withDur = ms.filter((mm) => mm[5]).pop();
+            if (withDur) lastDur = DUR[withDur[5].toLowerCase()] * (withDur[6] ? 1.5 : 1);
+            const ns = made.map(({ mm, base, midi }) => ({ base: midi, midi, start: t, dur: lastDur, label: CAP[base] + accGlyph(mm[3]), slide: !!mm[1], vib: !!mm[7], bar, phrase }));
+            ns.sort((a, b) => b.midi - a.midi);
+            ns.forEach((n) => { song.notes.push(n); song.phrases[phrase].notes.push(n); });
+            prevMidi = ns[0].midi; chordLow = ns[ns.length - 1].midi; t += lastDur;
+            continue;
+          }
+        }
         if ((m = tok.match(NOTE_RE))) {
           const base = m[2].toLowerCase();
           const pc = pcOf(PC[base] + accVal(m[3]));
           let midi;
           if (m[4] !== undefined) midi = 12 * (parseInt(m[4], 10) + 2) + PC[base] + accVal(m[3]);
           else if (prevMidi === null) midi = 60 + pc;
-          else {
-            midi = prevMidi - pcOf(prevMidi) + pc;
-            const cands = [midi - 12, midi, midi + 12];
-            midi = cands.reduce((a, b) => (Math.abs(b - prevMidi) < Math.abs(a - prevMidi) || (Math.abs(b - prevMidi) === Math.abs(a - prevMidi) && b > a)) ? b : a);
-          }
+          else midi = nearOct(prevMidi, pc);
           if (m[5]) lastDur = DUR[m[5].toLowerCase()] * (m[6] ? 1.5 : 1);
           const n = { base: midi, midi, start: t, dur: lastDur, label: CAP[base] + accGlyph(m[3]), slide: !!m[1], vib: !!m[7], bar, phrase };
           song.notes.push(n); song.phrases[phrase].notes.push(n);
-          prevMidi = midi; t += lastDur;
+          prevMidi = midi; chordLow = null; t += lastDur;
           continue;
         }
         if ((m = tok.match(REST_RE))) {
@@ -482,7 +509,7 @@ mesure: 4/4
         if ((m = tok.match(TIE_RE))) {
           if (m[1]) lastDur = DUR[m[1].toLowerCase()] * (m[2] ? 1.5 : 1);
           const prev = song.notes[song.notes.length - 1];
-          if (prev) { prev.dur += lastDur; if (m[3]) prev.vib = true; }
+          if (prev) song.notes.filter((n) => Math.abs(n.start - prev.start) < 1e-6).forEach((n) => { n.dur += lastDur; if (m[3]) n.vib = true; });
           t += lastDur; continue;
         }
         song.errors.push(`Ligne ${li + 1} : je ne comprends pas « ${tok} »`);
@@ -528,6 +555,7 @@ mesure: 4/4
     for (const [start, dur, midi, flags, bend, bar] of d.notes) {
       song.notes.push({ base: midi, midi, start, dur, label: NAME[pcOf(midi)], slide: !!(flags & 1), vib: !!(flags & 2), legato: !!(flags & 4), bend: bend || 0, bar, phrase: -1 });
     }
+    song.notes.sort((a, b) => a.start - b.start || b.midi - a.midi);
     song.end = song.notes.length ? Math.max(...song.notes.map((n) => n.start + n.dur)) : 0;
     const lastBar = song.notes.length ? song.notes[song.notes.length - 1].bar : 1;
     let secs = (d.sections || []).slice().sort((a, b) => a.bar - b.bar);
@@ -668,14 +696,14 @@ mesure: 4/4
       const p = pitch(), r = Math.round(p);
       s.landed = r;
       if (calib.step) { calibrate(data[1], ch); return; }
-      setLive(p, true); addTrace(t, p);
+      setLive(p, true); addTrace(t, p, ch);
       const m = land(r, t, "attack");
       if (m) capStart(ch, m, t, p);
     } else if (st === 0x80 || (st === 0x90 && data[2] === 0)) {
       if (s.note === data[1]) {
         s.on = false; s.pend = null;
         if (calib.step === "bend" && calib.ch === ch) { endBendCalib(); return; }
-        setLive(null); addTrace(t, null);
+        setLive(null); addTrace(t, null, ch);
         capEnd(ch, t);
       }
     } else if (st === 0xe0 && data.length >= 3) {
@@ -683,7 +711,7 @@ mesure: 4/4
       if (calib.step === "bend") { if (calib.ch === ch && s.on && Math.abs(s.bend) > 0.002) calib.last = s.bend; return; }
       if (!s.on || !S.bend) return;
       const p = pitch(), r = Math.round(p);
-      setLive(p, true); addTrace(t, p);
+      setLive(p, true); addTrace(t, p, ch);
       capSample(ch, t, p);
       // Pendant un bend demandé, la montée vers la note d'arrivée fait partie du geste : ce n'est pas une nouvelle note.
       const c = caps.get(ch);
@@ -902,42 +930,94 @@ mesure: 4/4
     for (let r = 0; r < S.rows; r++) { const c = m - (S.low + r * S.step); if (c >= 0 && c < S.cols) out.push({ r, c }); }
     return out;
   };
+  // Notes jouées ensemble : un groupe (une note seule ou un accord), la plus aiguë en tête.
+  // Chaque groupe connaît sa fin : la fin de sa note la plus longue, ou le groupe suivant.
+  function groupNotes(notes) {
+    const gs = [];
+    for (const n of notes) {
+      const g = gs[gs.length - 1];
+      if (g && Math.abs(g[0].start - n.start) < 1e-6) g.push(n); else gs.push([n]);
+    }
+    gs.forEach((g, i) => {
+      g.sort((a, b) => b.midi - a.midi);
+      g.end = Math.min(Math.max(...g.map((n) => n.start + n.dur)), i + 1 < gs.length ? gs[i + 1][0].start : Infinity);
+    });
+    return gs;
+  }
+  // Nom d'un groupe, du grave à l'aigu comme on lit un accord.
+  const groupLabel = (g) => g.length === 1 ? g[0].label : g.slice().reverse().map((n) => n.label).join(" ");
+
   // Doigté, comme un guitariste : la main tient une position de 4 cases (un doigt par case) sur toutes
   // les rangées. Changer de rangée ne coûte presque rien, déplacer la main coûte cher, écarter le doigt
-  // d'une case en dehors de la position coûte un peu. Un glissé reste sur sa rangée.
-  // Chemin le moins coûteux sur tout le passage (Viterbi), état = (case, position de la main).
+  // d'une case en dehors de la position coûte un peu. Un glissé reste sur sa rangée. Un accord met
+  // chaque note sur sa propre rangée, dans la position de la main, comme une forme d'accord à la guitare.
+  // Chemin le moins coûteux sur tout le passage (Viterbi), état = (cases, position de la main).
   function finger(notes) {
     const SPAN = 4, mid = (S.rows - 1) / 2, maxH = Math.max(0, S.cols - SPAN);
+    const out = (c, h) => c < h ? h - c : c > h + SPAN - 1 ? c - (h + SPAN - 1) : 0;
+    const prefer = (r, h) => Math.abs(r - mid) * 0.06 + Math.abs(h - maxH / 2) * 0.04;
     let prev = null;
     const layers = [];
-    for (const n of notes) {
-      const cands = cellsFor(n.midi);
-      if (!cands.length) { n.cell = null; layers.push(null); continue; }
+    for (const g of groupNotes(notes)) {
+      const ns = g.filter((n) => { const ok = cellsFor(n.midi).length > 0; if (!ok) n.cell = null; return ok; });
+      if (!ns.length) continue;
       const states = [];
-      for (const cell of cands) {
-        for (let h = Math.max(0, cell.c - SPAN); h <= Math.min(maxH, cell.c + 1); h++) {
-          const stretch = (cell.c < h || cell.c > h + SPAN - 1) ? 0.6 : 0;
-          // Légère préférence pour le centre de la grille, à l'écart des bords de l'écran.
-          states.push({ cell, h, here: stretch + Math.abs(cell.r - mid) * 0.06 + Math.abs(h - maxH / 2) * 0.04 });
+      if (ns.length === 1) {
+        for (const cell of cellsFor(ns[0].midi)) {
+          for (let h = Math.max(0, cell.c - SPAN); h <= Math.min(maxH, cell.c + 1); h++) {
+            const stretch = out(cell.c, h) ? 0.6 : 0;
+            states.push({ cells: [cell], rep: cell.r, h, here: stretch + prefer(cell.r, h) });
+          }
+        }
+      } else {
+        // Pour chaque position de la main, la meilleure façon de poser l'accord (une rangée par note).
+        const cands = ns.map((n) => cellsFor(n.midi));
+        const order = ns.map((_, i) => i).sort((a, b) => cands[a].length - cands[b].length);
+        for (let h = 0; h <= maxH; h++) {
+          let best = null, bestCost = Infinity;
+          const pick = new Array(ns.length), used = new Set();
+          const dfs = (k, cost) => {
+            if (cost >= bestCost) return;
+            if (k === order.length) { bestCost = cost; best = pick.slice(); return; }
+            const i = order[k];
+            for (const cell of cands[i]) {
+              if (used.has(cell.r)) continue;
+              const o = out(cell.c, h);
+              if (o > 2) continue;
+              used.add(cell.r); pick[i] = cell;
+              dfs(k + 1, cost + o * 0.8);
+              used.delete(cell.r);
+            }
+          };
+          dfs(0, 0);
+          if (best) states.push({ cells: best, rep: best[0].r, h, here: bestCost + prefer(best.reduce((a, c) => a + c.r, 0) / best.length, h) });
+        }
+        // Accord impossible à poser d'une main (trop de notes, trop écartées) : chaque note à sa place la plus simple.
+        if (!states.length) {
+          for (let h = 0; h <= maxH; h++) {
+            const cells = cands.map((cs) => cs.reduce((a, c) => (out(c.c, h) < out(a.c, h) ? c : a)));
+            states.push({ cells, rep: cells[0].r, h, here: 3 + cells.reduce((a, c) => a + out(c.c, h), 0) * 0.8 + prefer(cells[0].r, h) });
+          }
         }
       }
-      const layer = states.map((s) => {
-        if (!prev) return { ...s, cost: s.here + Math.abs(s.h - 3) * 0.05, from: -1 };
+      const slide = ns[0].slide;
+      const layer = states.map((st) => {
+        if (!prev) return { ...st, cost: st.here + Math.abs(st.h - 3) * 0.05, from: -1 };
         let best = Infinity, bi = -1;
         prev.layer.forEach((p, i) => {
-          const dh = Math.abs(s.h - p.h), dr = Math.abs(s.cell.r - p.cell.r);
-          const t = dh * 1.0 + (dh ? 0.5 : 0) + dr * 0.25 + (n.slide ? dr * 3 : 0);
+          const dh = Math.abs(st.h - p.h), dr = Math.abs(st.rep - p.rep);
+          const t = dh * 1.0 + (dh ? 0.5 : 0) + dr * 0.25 + (slide ? dr * 3 : 0);
           if (p.cost + t < best) { best = p.cost + t; bi = i; }
         });
-        return { ...s, cost: best + s.here, from: bi };
+        return { ...st, cost: best + st.here, from: bi };
       });
-      const entry = { layer, prevIdx: prev ? prev.idx : -1, idx: layers.length, note: n };
+      const entry = { layer, prevIdx: prev ? prev.idx : -1, idx: layers.length, ns };
       layers.push(entry); prev = entry;
     }
     if (!prev) return;
     let i = prev.layer.reduce((b, x, k, a) => (x.cost < a[b].cost ? k : b), 0), e = prev;
     while (e) {
-      e.note.cell = e.layer[i].cell;
+      e.ns.forEach((n, k) => { n.cell = e.layer[i].cells[k]; });
       const from = e.layer[i].from;
       e = e.prevIdx >= 0 ? layers[e.prevIdx] : null;
       i = from;
@@ -948,6 +1028,18 @@ mesure: 4/4
     const p = prefs();
     song.notes.forEach((n) => { n.midi = n.base + 12 * p.oct; });
     finger(song.notes);
+    // Accords : chaque note connaît son groupe ; un glissé part de la note du groupe précédent
+    // posée sur la même rangée (sinon la plus proche en hauteur).
+    song.groups = groupNotes(song.notes);
+    song.hasChords = song.groups.some((g) => g.length > 1);
+    song.groups.forEach((g, gi) => {
+      const pg = gi ? song.groups[gi - 1] : null;
+      g.forEach((n) => {
+        n.top = n === g[0]; n.chord = g.length > 1 ? g : null; n.from = null;
+        if (n.slide && pg) n.from = (n.cell && pg.find((q) => q.cell && q.cell.r === n.cell.r)) || pg.reduce((a, q) => (Math.abs(q.midi - n.midi) < Math.abs(a.midi - n.midi) ? q : a));
+      });
+    });
+    roll.classList.toggle("tall", song.hasChords);
     // Échelle du bandeau : assez large pour lire les notes rapides, hauteur cadrée sur le passage.
     levelCache = null;
     renderLevel();
@@ -1030,7 +1122,7 @@ mesure: 4/4
   // Comme un prof qui simplifie un solo : d'abord le squelette (temps forts et notes longues), puis
   // toutes les notes posées sur les temps, puis tout le passage, et enfin les bends et vibratos notés.
   // Les notes masquées sont jouées par l'app pour que la musique reste entière.
-  const LEVEL_NAMES = { skel: "Squelette", beats: "Les temps", all: "Toutes les notes", expr: "Avec l'expression" };
+  const LEVEL_NAMES = { skel: "Squelette", beats: "Les temps", melody: "Une note à la fois", all: "Toutes les notes", expr: "Avec l'expression" };
   const rangeKey = () => { const p = prefs(); return p.range === "bars" ? `bars:${p.barFrom || 1}-${p.barTo || ""}` : String(p.range); };
   let levelCache = null;
   function metricWeight(n) {
@@ -1055,15 +1147,23 @@ mesure: 4/4
   function levels() {
     const key = songId + "#" + rangeKey() + "#" + song.notes.length;
     if (levelCache && levelCache.key === key) return levelCache.list;
+    // Les niveaux simplifiés suivent la note du dessus de chaque accord (la mélodie) ; les accords
+    // complets arrivent ensuite.
     const notes = rangeNotes(), list = [];
-    let skel = thin(notes.filter((n) => metricWeight(n) >= 3 || n.dur >= 1.5 - 1e-6), 1);
-    if (skel.length < Math.max(2, notes.length * 0.15)) skel = thin(notes.filter((n) => metricWeight(n) >= 2 || n.dur >= 1 - 1e-6), 1);
-    const beats = thin(notes.filter((n) => metricWeight(n) >= 2 || n.dur >= 1 - 1e-6), 0.5);
-    if (skel.length >= 2 && skel.length < notes.length && skel.length < beats.length) list.push({ id: "skel", notes: skel });
-    if (beats.length >= 2 && beats.length < notes.length) list.push({ id: "beats", notes: beats });
+    const tops = notes.filter((n) => n.top !== false);
+    let skel = thin(tops.filter((n) => metricWeight(n) >= 3 || n.dur >= 1.5 - 1e-6), 1);
+    if (skel.length < Math.max(2, tops.length * 0.15)) skel = thin(tops.filter((n) => metricWeight(n) >= 2 || n.dur >= 1 - 1e-6), 1);
+    const beats = thin(tops.filter((n) => metricWeight(n) >= 2 || n.dur >= 1 - 1e-6), 0.5);
+    if (skel.length >= 2 && skel.length < tops.length && skel.length < beats.length) list.push({ id: "skel", notes: skel });
+    if (beats.length >= 2 && beats.length < tops.length) list.push({ id: "beats", notes: beats });
+    if (tops.length < notes.length) list.push({ id: "melody", notes: tops });
     list.push({ id: "all", notes });
     if (notes.some((n) => n.bend || n.vib)) list.push({ id: "expr", notes, expr: true });
-    list.forEach((l) => { l.name = LEVEL_NAMES[l.id]; l.set = new Set(l.notes); });
+    const chordy = tops.length < notes.length;
+    list.forEach((l) => {
+      l.name = l.id === "all" && chordy ? "Avec les accords" : l.id === "expr" && chordy ? "Accords et expression" : LEVEL_NAMES[l.id];
+      l.set = new Set(l.notes); l.groups = groupNotes(l.notes);
+    });
     levelCache = { key, list };
     return list;
   }
@@ -1128,7 +1228,8 @@ mesure: 4/4
     const lv = level(), L = curLevel(), nLevels = levels().length;
     const notes = demo ? rangeNotes() : lv.notes;
     const fill = demo ? [] : rangeNotes().filter((n) => !lv.set.has(n));
-    const lvInfo = { L, nLevels, name: lv.name, full: lv.id === "all" || lv.id === "expr", exprOn: !!lv.expr };
+    const groups = demo ? groupNotes(notes) : lv.groups;
+    const lvInfo = { L, nLevels, name: lv.name, full: lv.id === "all" || lv.id === "expr", exprOn: !!lv.expr, groups };
     if (!keepResult) $("result").hidden = true;
     if (mode() === "wait" && !demo) {
       run = { wait: true, notes, cursor: 0, wrong: 0, res: new Map(), expr: new Map(), t0: performance.now(), ...lvInfo };
@@ -1147,10 +1248,11 @@ mesure: 4/4
     // Fenêtre de jeu de chaque note : ±220 ms au plus, resserrée à la moitié de l'écart avec ses voisines
     // pour que les traits rapides restent jugés note par note.
     const win = new Map(), msb = spb * 1000;
-    notes.forEach((n, i) => {
-      const gp = i > 0 ? n.start - notes[i - 1].start : Infinity;
-      const gn = i + 1 < notes.length ? notes[i + 1].start - n.start : Infinity;
-      win.set(n, Math.max(40, Math.min(WIN, Math.min(gp, gn) * msb * 0.5)));
+    groups.forEach((g, i) => {
+      const gp = i > 0 ? g[0].start - groups[i - 1][0].start : Infinity;
+      const gn = i + 1 < groups.length ? groups[i + 1][0].start - g[0].start : Infinity;
+      const w = Math.max(40, Math.min(WIN, Math.min(gp, gn) * msb * 0.5));
+      g.forEach((n) => win.set(n, w));
     });
     // Accords : celui en cours au début du passage, puis les changements.
     const chords = [];
@@ -1247,21 +1349,26 @@ mesure: 4/4
   function land(r, t, kind) {
     if (!run || run.done) return;
     if (run.wait) {
-      const n = run.notes[run.cursor];
-      if (!n) return;
-      if (matches(r, n)) {
+      // Un accord est validé quand chacune de ses notes a été jouée, dans n'importe quel ordre.
+      const g = run.groups[run.cursor];
+      if (!g) return;
+      const n = g.find((x) => !run.res.has(x) && matches(r, x));
+      if (n) {
         run.res.set(n, { g: "parfait" });
-        run.cursor++;
-        say(`<span class="ok">${n.label}</span>`);
-        if (run.cursor >= run.notes.length) {
+        const rest = g.filter((x) => !run.res.has(x));
+        if (!rest.length) run.cursor++;
+        say(`<span class="ok">${n.label}</span>` + (rest.length ? ` · encore ${groupLabel(rest)}` : ""));
+        if (run.cursor >= run.groups.length) {
           // Dernière note avec bend ou vibrato : le bilan attend que le geste soit fini.
           if (S.bend && run.exprOn && (n.bend || n.vib)) run.finishOnCap = true; else finishWait();
         }
         afterStateChange();
         return n;
-      } else if (kind === "attack") {
+      } else if (kind === "attack" && !g.some((x) => matches(r, x))) {
         run.wrong++;
-        say(`<span class="warn">${NAME[pcOf(r)]}${S.octFree ? "" : octFr(r)} au lieu de ${n.label}${S.octFree ? "" : octFr(n.midi)}</span>`);
+        const rest = g.filter((x) => !run.res.has(x));
+        const want = rest.length === 1 ? rest[0].label + (S.octFree ? "" : octFr(rest[0].midi)) : groupLabel(rest);
+        say(`<span class="warn">${NAME[pcOf(r)]}${S.octFree ? "" : octFr(r)} au lieu de ${want}</span>`);
       }
       return null;
     }
@@ -1408,17 +1515,21 @@ mesure: 4/4
   // ---------------------------------------------------------------- Jeu en direct (ce que GeoShred envoie)
   const live = { p: null };
   function setLive(p) {
+    const held = heldPitches();
+    if (p === null && held.length) p = held[held.length - 1];
     live.p = p;
     if (p === null) { $("live").innerHTML = `Tu joues : <b>–</b>`; }
-    else {
+    else if (held.length > 1) {
+      $("live").innerHTML = `Tu joues : <b>${held.map(Math.round).sort((a, b) => a - b).map(nameOf).join(" ")}</b>`;
+    } else {
       const r = Math.round(p), cents = Math.round((p - r) * 100);
       $("live").innerHTML = `Tu joues : <b>${nameOf(r)}</b>` + (S.bend && Math.abs(cents) >= 3 ? ` <span>${cents > 0 ? "+" : ""}${cents} cents</span>` : "");
     }
     renderGrid();
   }
-  function addTrace(t, p) {
+  function addTrace(t, p, ch) {
     if (!run || run.wait || run.done) return;
-    run.trace.push({ b: beatAt(t), p });
+    run.trace.push({ b: beatAt(t), p, ch });
     if (run.trace.length > 4000) run.trace.splice(0, 1000);
   }
 
@@ -1432,61 +1543,74 @@ mesure: 4/4
   }
   const CELL = 50, PAD = 3;
   let gridKey = "";
+  // Cibles : le groupe à jouer (une note ou un accord) et les trois suivants.
   function targets() {
-    const notes = activeNotes();
-    if (run && run.wait) return { cur: run.notes[run.cursor] || null, next: run.notes.slice(run.cursor + 1, run.cursor + 4), prev: run.notes[run.cursor - 1] || null };
+    if (run && run.wait) { const gs = run.groups; return { cur: gs[run.cursor] || null, next: gs.slice(run.cursor + 1, run.cursor + 4) }; }
     if (run && !run.wait && !run.done) {
-      const b = beatNow();
-      let i = run.notes.findIndex((n) => n.start + n.dur > b + 0.02);
-      if (i < 0) return { cur: null, next: [], prev: null };
-      return { cur: run.notes[i], next: run.notes.slice(i + 1, i + 4), prev: run.notes[i - 1] || null };
+      const b = beatNow(), gs = run.groups;
+      const i = gs.findIndex((g) => g.end > b + 0.02);
+      if (i < 0) return { cur: null, next: [] };
+      return { cur: gs[i], next: gs.slice(i + 1, i + 4) };
     }
-    return { cur: notes[0] || null, next: notes.slice(1, 4), prev: null };
+    const gs = level().groups;
+    return { cur: gs[0] || null, next: gs.slice(1, 4) };
   }
+  // Hauteurs tenues en ce moment sur GeoShred (une par canal en MPE).
+  const heldPitches = () => [...chans.values()].filter((c) => c.on && c.note !== null).map((c) => c.note + c.bend * S.bend);
   function renderGrid() {
     const tg = targets();
-    const liveR = live.p === null ? null : Math.round(live.p);
-    const key = [S.rows, S.cols, S.low, S.step, tg.cur && song.notes.indexOf(tg.cur), liveR, prefs().oct, rangeKey(), curLevel(), run ? run.cursor : -1].join(",");
+    const held = heldPitches().map(Math.round), liveRs = new Set(held);
+    const cur = tg.cur || [];
+    const key = [S.rows, S.cols, S.low, S.step, cur.length && song.notes.indexOf(cur[0]), held.join("/"), prefs().oct, rangeKey(), curLevel(), run ? run.cursor : -1, run ? run.res.size : -1].join(",");
     if (key === gridKey) return;
     gridKey = key;
     const W = S.cols * CELL, H = S.rows * CELL;
     const id = (r, c) => r + ":" + c;
-    const curCell = tg.cur && tg.cur.cell;
-    const nextAt = new Map();
-    tg.next.forEach((n, k) => { if (n.cell && !nextAt.has(id(n.cell.r, n.cell.c))) nextAt.set(id(n.cell.r, n.cell.c), k + 1); });
-    const hit = curCell && liveR !== null && matches(liveR, tg.cur);
+    const curNotes = cur.filter((n) => n.cell);
+    const curAt = new Set(curNotes.map((n) => id(n.cell.r, n.cell.c)));
+    const nextAt = new Map(), nextNotes = [];
+    tg.next.forEach((g, k) => g.forEach((n) => {
+      if (!n.cell) return;
+      const i = id(n.cell.r, n.cell.c);
+      if (curAt.has(i) || nextAt.has(i)) return;
+      nextAt.set(i, k + 1); nextNotes.push(n);
+    }));
     let cells = "", strings = "", labels = "", marks = "";
     const cx = (c) => c * CELL + CELL / 2, cy = (r) => (S.rows - 1 - r) * CELL + CELL / 2;
     for (let r = 0; r < S.rows; r++) {
       const y = (S.rows - 1 - r) * CELL;
       for (let c = 0; c < S.cols; c++) {
         const m = S.low + r * S.step + c, pc = pcOf(m), x = c * CELL;
-        const isCur = curCell && curCell.r === r && curCell.c === c;
+        const isCur = curAt.has(id(r, c));
         cells += `<rect class="cell" data-r="${r}" data-c="${c}" x="${x + PAD}" y="${y + PAD}" width="${CELL - 2 * PAD}" height="${CELL - 2 * PAD}" rx="7" fill="var(${isCur ? "--cell-hit" : pc in NAT ? "--cell" : "--cell-acc"})"/>`;
         if (!isCur && pc in NAT && !nextAt.has(id(r, c))) labels += `<text x="${x + CELL / 2}" y="${y + CELL / 2 + 5}" text-anchor="middle" font-size="13" font-weight="600" font-family="Inter, sans-serif" fill="var(--cell-label)" pointer-events="none">${NAT[pc]}</text>`;
-        if (liveR !== null && m === liveR && !isCur) marks += `<circle cx="${cx(c)}" cy="${cy(r)}" r="19" fill="none" stroke="var(--live)" stroke-width="3" pointer-events="none"/>`;
+        if (liveRs.has(m) && !isCur) marks += `<circle cx="${cx(c)}" cy="${cy(r)}" r="19" fill="none" stroke="var(--live)" stroke-width="3" pointer-events="none"/>`;
       }
       strings += `<line x1="0" x2="${W}" y1="${y + CELL / 2}" y2="${y + CELL / 2}" stroke="var(--string)" stroke-width="1.2" pointer-events="none"/>`;
     }
-    tg.next.slice().reverse().forEach((n) => {
-      if (!n.cell) return;
-      const k = nextAt.get(id(n.cell.r, n.cell.c));
-      if (curCell && n.cell.r === curCell.r && n.cell.c === curCell.c) return;
-      marks += `<circle cx="${cx(n.cell.c)}" cy="${cy(n.cell.r)}" r="17" fill="var(--surface)" stroke="var(--dot)" stroke-width="2.5" opacity="${1 - (k - 1) * 0.25}" pointer-events="none"/>` +
-        `<text x="${cx(n.cell.c)}" y="${cy(n.cell.r) + 5}" text-anchor="middle" font-size="13" font-weight="700" font-family="Inter, sans-serif" fill="var(--dot)" opacity="${1 - (k - 1) * 0.25}" pointer-events="none">${n.label}</text>`;
+    nextNotes.slice().reverse().forEach((n) => {
+      const k = nextAt.get(id(n.cell.r, n.cell.c)), op = 1 - (k - 1) * 0.25;
+      marks += `<circle cx="${cx(n.cell.c)}" cy="${cy(n.cell.r)}" r="17" fill="var(--surface)" stroke="var(--dot)" stroke-width="2.5" opacity="${op}" pointer-events="none"/>` +
+        `<text x="${cx(n.cell.c)}" y="${cy(n.cell.r) + 5}" text-anchor="middle" font-size="13" font-weight="700" font-family="Inter, sans-serif" fill="var(--dot)" opacity="${op}" pointer-events="none">${n.label}</text>`;
     });
-    if (curCell) {
-      const x = cx(curCell.c), y = cy(curCell.r);
-      if (tg.cur.slide && tg.prev && tg.prev.cell) {
-        const px = cx(tg.prev.cell.c), py = cy(tg.prev.cell.r);
-        marks += `<line x1="${px}" y1="${py}" x2="${x}" y2="${y}" stroke="var(--dot)" stroke-width="5" stroke-linecap="round" opacity=".45" pointer-events="none"/>`;
+    // Accord : la forme de la main, un trait qui relie ses notes de rangée en rangée.
+    if (curNotes.length > 1) {
+      const pts = curNotes.slice().sort((a, b) => a.cell.r - b.cell.r).map((n) => `${cx(n.cell.c)},${cy(n.cell.r)}`).join(" ");
+      marks += `<polyline points="${pts}" fill="none" stroke="var(--dot)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" opacity=".25" pointer-events="none"/>`;
+    }
+    for (const n of curNotes) {
+      const x = cx(n.cell.c), y = cy(n.cell.r);
+      if (n.slide && n.from && n.from.cell) {
+        marks += `<line x1="${cx(n.from.cell.c)}" y1="${cy(n.from.cell.r)}" x2="${x}" y2="${y}" stroke="var(--dot)" stroke-width="5" stroke-linecap="round" opacity=".45" pointer-events="none"/>`;
       }
+      // Vert : la note est tenue (ou déjà jouée dans l'accord en pas à pas).
+      const hit = held.some((r) => matches(r, n)) || (run && run.wait && run.res.has(n));
       marks += `<circle cx="${x}" cy="${y}" r="20" fill="var(${hit ? "--ok" : "--dot"})" pointer-events="none"/>` +
-        `<text x="${x}" y="${y + 5}" text-anchor="middle" font-size="14" font-weight="700" font-family="Inter, sans-serif" fill="var(--dot-ink)" pointer-events="none">${tg.cur.label}</text>`;
-      const above = [tg.cur.bend ? "↑ " + bendText(tg.cur.bend) : "", tg.cur.vib ? "∿" : ""].filter(Boolean).join("  ");
+        `<text x="${x}" y="${y + 5}" text-anchor="middle" font-size="14" font-weight="700" font-family="Inter, sans-serif" fill="var(--dot-ink)" pointer-events="none">${n.label}</text>`;
+      const above = [n.bend ? "↑ " + bendText(n.bend) : "", n.vib ? "∿" : ""].filter(Boolean).join("  ");
       if (above) marks += `<text x="${x}" y="${y - 23}" text-anchor="middle" font-size="14" font-weight="700" font-family="Inter, sans-serif" fill="var(--dot)" stroke="var(--surface)" stroke-width="3" paint-order="stroke" pointer-events="none">${above}</text>`;
     }
-    const aria = tg.cur ? `Note à jouer : ${tg.cur.label}` : "Grille GeoShred";
+    const aria = cur.length ? `${cur.length > 1 ? "Accord" : "Note"} à jouer : ${groupLabel(cur)}` : "Grille GeoShred";
     $("grid").innerHTML = `<svg viewBox="0 -8 ${W} ${H + 8}" role="img" aria-label="${aria}">${cells}${strings}${labels}${marks}</svg>`;
   }
 
@@ -1522,7 +1646,7 @@ mesure: 4/4
     const rn0 = rangeNotes()[0];
     if (run && !run.wait) nowB = run.done ? run.endB : run.pending ? run.startBeat : beatNow();
     else {
-      const target = run && run.wait ? (run.notes[run.cursor] || run.notes[run.notes.length - 1]).start : rn0 ? rn0.start : 0;
+      const target = run && run.wait ? (run.groups[run.cursor] || run.groups[run.groups.length - 1])[0].start : rn0 ? rn0.start : 0;
       view.beat += (target - 0.5 - view.beat) * 0.15;
       nowB = view.beat;
     }
@@ -1534,6 +1658,8 @@ mesure: 4/4
     let lo = song.lo, hi = song.hi;
     if (hi - lo < 12) { const mid = (hi + lo) / 2; lo = mid - 6; hi = mid + 6; }
     const Y = (p) => top + (hi - p) / (hi - lo) * (bot - top);
+    // Barres moins hautes quand les notes d'un accord sont proches, pour qu'elles ne se recouvrent pas.
+    const h = song.hasChords ? Math.max(9, Math.min(16, Math.round((bot - top) / (hi - lo) * 2.2))) : 16;
     const b0 = nowB - nowX / ppb - 1, b1 = nowB + (Wc - nowX) / ppb + 1;
 
     // Mesures
@@ -1553,36 +1679,36 @@ mesure: 4/4
     }
     // Notes
     ctx.textBaseline = "middle";
-    let prevN = null;
-    const curNote = run ? targets().cur : null;
+    const curSet = new Set(run ? targets().cur || [] : []);
     for (const n of song.notes) {
       const x = X(n.start), w = n.dur * ppb - 3;
-      if (x + w < -20 || x > Wc + 20) { prevN = n; continue; }
-      const y = Y(n.midi), h = 16;
+      if (x + w < -20 || x > Wc + 20) continue;
+      const y = Y(n.midi);
       const res = run && run.res.get(n);
       let fill = inRange.has(n) ? colors["--bar"] : colors["--bar-dim"], ink = colors["--surface"];
       if (inRange.has(n) && !playSet.has(n)) {
         // Note masquée par le niveau : un contour en pointillé avec son nom, jouée par l'app.
         ctx.strokeStyle = colors["--bar"]; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]);
-        rr(ctx, x, y - 7, Math.max(6, w), 14, 5); ctx.stroke(); ctx.setLineDash([]);
-        if (w > 28) {
+        rr(ctx, x, y - h / 2 + 1, Math.max(6, w), h - 2, 5); ctx.stroke(); ctx.setLineDash([]);
+        if (w > 28 && h >= 11) {
           ctx.fillStyle = colors["--muted"]; ctx.font = "600 10px Inter, sans-serif";
           ctx.fillText(n.label, x + 6, y + 0.5);
         }
-        prevN = n; continue;
+        continue;
       }
-      const tg = curNote === n;
+      const tg = curSet.has(n);
       if (tg) fill = colors["--dot"];
       if (res) fill = res.g === "parfait" ? colors["--ok"] : res.g === "juste" ? colors["--ok-soft"] : res.g === "limite" ? colors["--warn"] : colors["--miss"];
-      if (n.slide && prevN && Math.abs(prevN.start + prevN.dur - n.start) < 1e-6) {
+      const pf = n.from;
+      if (n.slide && pf && Math.abs(pf.start + pf.dur - n.start) < 1e-6) {
         ctx.strokeStyle = fill; ctx.lineWidth = 3; ctx.globalAlpha = 0.6;
-        ctx.beginPath(); ctx.moveTo(X(prevN.start + prevN.dur) - 4, Y(prevN.midi)); ctx.lineTo(x + 4, y); ctx.stroke(); ctx.globalAlpha = 1;
+        ctx.beginPath(); ctx.moveTo(X(pf.start + pf.dur) - 4, Y(pf.midi)); ctx.lineTo(x + 4, y); ctx.stroke(); ctx.globalAlpha = 1;
       }
       if (res && res.g === "rate") { ctx.strokeStyle = fill; ctx.lineWidth = 2; rr(ctx, x, y - h / 2, Math.max(6, w), h, 5); ctx.stroke(); }
       else { ctx.fillStyle = fill; rr(ctx, x, y - h / 2, Math.max(6, w), h, 5); ctx.fill(); }
-      if (w > 28) {
+      if (w > 28 && h >= 11) {
         ctx.fillStyle = res && res.g === "rate" ? fill : ink;
-        ctx.font = "700 11px Inter, sans-serif";
+        ctx.font = `700 ${h >= 14 ? 11 : 10}px Inter, sans-serif`;
         ctx.fillText(n.label, x + 6, y + 0.5);
       }
       // Les marques d'expression prennent la couleur du jugement : vert réussi, orange approchant, rouge manqué.
@@ -1606,18 +1732,23 @@ mesure: 4/4
         ctx.fillText(bendText(n.bend) + errTxt, bx + 3, y - h / 2 - rise + 8);
         ctx.textBaseline = "middle";
       }
-      prevN = n;
     }
     // Ce que tu as joué : la courbe de hauteur (vibrato et glissés visibles).
+    // Une courbe par doigt (canal MPE) : les notes d'un accord ne se mélangent pas.
     if (run && !run.wait && run.trace.length) {
       ctx.strokeStyle = colors["--trace"]; ctx.lineWidth = 2; ctx.beginPath();
-      let pen = false;
+      const pen = new Map();
       for (const s of run.trace) {
-        if (s.p === null) { pen = false; continue; }
-        const x = X(s.b), y = Y(s.p);
-        if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+        const k = s.ch || 0;
+        if (s.p === null) { pen.delete(k); continue; }
+        const x = X(s.b), y = Y(s.p), q = pen.get(k);
+        if (q) { ctx.moveTo(q[0], q[1]); ctx.lineTo(x, y); } else { ctx.moveTo(x, y); ctx.lineTo(x + 0.5, y); }
+        pen.set(k, [x, y, s.p]);
       }
-      if (live.p !== null && pen && !run.done) ctx.lineTo(X(beatAt(performance.now() + S.latency)), Y(live.p));
+      if (!run.done) {
+        const xn = X(beatAt(performance.now() + S.latency));
+        for (const q of pen.values()) { ctx.moveTo(q[0], q[1]); ctx.lineTo(xn, Y(q[2])); }
+      }
       ctx.stroke();
     }
     // Ligne du présent
@@ -1648,8 +1779,8 @@ mesure: 4/4
     let step = "Prêt", big = "", score = "";
     const tg = song ? targets() : { cur: null };
     if (run && run.wait) {
-      step = `Pas à pas · niveau ${run.L + 1}/${run.nLevels} · joue la note rouge`;
-      big = tg.cur ? `${tg.cur.label}<small>${run.cursor + 1} / ${run.notes.length}</small>` : "Bravo";
+      step = `Pas à pas · niveau ${run.L + 1}/${run.nLevels} · joue ${tg.cur && tg.cur.length > 1 ? "l'accord rouge" : "la note rouge"}`;
+      big = tg.cur ? `${groupLabel(tg.cur)}<small>${run.cursor + 1} / ${run.groups.length}</small>` : "Bravo";
       score = run.wrong ? `${run.wrong} fausse${run.wrong > 1 ? "s" : ""} note${run.wrong > 1 ? "s" : ""}` : "";
     } else if (run && !run.wait && !run.done && run.pending) {
       step = "Lancement de l'enregistrement…";
@@ -1661,7 +1792,7 @@ mesure: 4/4
         big = String(left);
       } else {
         step = run.demo ? "Écoute le modèle" : `${mode() === "loop" ? "Boucle" : "En rythme"} · niveau ${run.L + 1}/${run.nLevels}`;
-        big = tg.cur ? tg.cur.label : "";
+        big = tg.cur ? groupLabel(tg.cur) : "";
       }
       if (!run.demo) {
         let ok = 0, done = 0;
@@ -1816,7 +1947,8 @@ mesure: 4/4
     fillSongs(); loadSong(id);
   });
   $("song-new").addEventListener("click", () => {
-    $("song-text").value = "titre: Nouveau morceau\ncompositeur: \ntempo: 90\nmesure: 4/4\n{Do} Do3:n Ré Mi Fa | Sol:b Sol:b";
+    $("song-text").value = "titre: Nouveau morceau\ncompositeur: \ntempo: 90\nmesure: 4/4\n{Do} Do3:n Ré Mi Fa | Sol:b Do3+Mi+Sol:b";
+    $("song-text").readOnly = false; $("song-save").disabled = false;   // aussi depuis une tablature importée
     $("song-text").focus();
     showErrors([]);
   });
@@ -1855,9 +1987,9 @@ mesure: 4/4
       if (beat.isRest) continue;
       const ns = beat.notes.filter((n) => !n.isDead);
       if (!ns.length) continue;
-      const top = ns.reduce((a, b) => (b.realValue > a.realValue ? b : a));
+      ns.sort((a, b) => b.realValue - a.realValue);
       const abs = beat.absolutePlaybackStart ?? (mbs[bar.index].start + beat.playbackStart);
-      out.push({ beat, n: top, start: abs / Q, dur: beat.playbackDuration / Q, bar: bar.index + 1 });
+      out.push({ beat, ns, n: ns[0], start: abs / Q, dur: beat.playbackDuration / Q, bar: bar.index + 1 });
     }
     return out.sort((a, b) => a.start - b.start || b.n.realValue - a.n.realValue);
   }
@@ -1865,23 +1997,30 @@ mesure: 4/4
     const Q = 960, mbs = score.masterBars, tr = score.tracks[ti];
     const raw = trackBeats(score, tr), notes = [];
     const r6 = (x) => Math.round(x * 1e6) / 1e6;
-    let last = null, prevRaw = null;
+    // Toutes les notes de chaque coup, accords compris. Une note liée prolonge la même hauteur,
+    // un glissé part de la note précédente sur la même corde.
+    const lastByPitch = new Map(), prevByString = new Map();
     for (const x of raw) {
-      if (last && Math.abs(x.start - last[0]) < 1e-6) continue;         // même instant : on garde la plus aiguë
-      const n = x.n;
-      if (n.isTieDestination && last && last[2] === n.realValue) {       // note liée : on prolonge
-        last[1] = r6(x.start + x.dur - last[0]);
-        if (n.vibrato || x.beat.vibrato) last[3] |= 2;
-        prevRaw = x; continue;
+      const seen = new Set();
+      for (const n of x.ns) {
+        if (seen.has(n.realValue)) continue;                              // unisson : une seule fois
+        seen.add(n.realValue);
+        const lp = lastByPitch.get(n.realValue);
+        if (n.isTieDestination && lp && Math.abs(lp[0] + lp[1] - x.start) < 0.05) {
+          lp[1] = r6(x.start + x.dur - lp[0]);
+          if (n.vibrato || x.beat.vibrato) lp[3] |= 2;
+          prevByString.set(n.string, n); continue;
+        }
+        let flags = 0;
+        const ps = prevByString.get(n.string);
+        if (ps && (ps.slideOutType === 1 || ps.slideOutType === 2)) flags |= 1;
+        if (n.vibrato || x.beat.vibrato) flags |= 2;
+        if (n.isHammerPullDestination) flags |= 4;
+        let bend = 0;
+        if (n.hasBend && n.bendPoints && n.bendPoints.length) bend = Math.max(...n.bendPoints.map((p) => p.value)) / 2;
+        const e = [r6(x.start), r6(x.dur), n.realValue, flags, bend, x.bar];
+        notes.push(e); lastByPitch.set(n.realValue, e); prevByString.set(n.string, n);
       }
-      let flags = 0;
-      if (prevRaw && (prevRaw.n.slideOutType === 1 || prevRaw.n.slideOutType === 2)) flags |= 1;
-      if (n.vibrato || x.beat.vibrato) flags |= 2;
-      if (n.isHammerPullDestination) flags |= 4;
-      let bend = 0;
-      if (n.hasBend && n.bendPoints && n.bendPoints.length) bend = Math.max(...n.bendPoints.map((p) => p.value)) / 2;
-      last = [r6(x.start), r6(x.dur), n.realValue, flags, bend, x.bar];
-      notes.push(last); prevRaw = x;
     }
     const first = mbs.find((m) => !m.isAnacrusis) || mbs[0];
     const sections = [];
@@ -2037,12 +2176,15 @@ mesure: 4/4
   // retrouvés dans le pitch bend (et la modulation) joués pendant la note.
   function midiPartToData(mp, pt) {
     const Q = mp.Q, eps = Q / 24, snap = (ticks) => Math.round(ticks / Q * 48) / 48;
-    const groups = [];
+    // Notes jouées ensemble (accord) : un groupe, la plus aiguë en tête.
+    const chordsAt = [];
     for (const n of pt.notes) {
-      const g = groups[groups.length - 1];
-      if (g && n.s - g.s < eps) { if (n.midi > g.midi) Object.assign(g, n); continue; }
-      groups.push({ ...n });
+      const g = chordsAt[chordsAt.length - 1];
+      if (g && n.s - g[0].s < eps) { if (!g.some((x) => x.midi === n.midi)) g.push({ ...n }); continue; }
+      chordsAt.push([{ ...n }]);
     }
+    chordsAt.forEach((g) => g.sort((a, b) => b.midi - a.midi));
+    const groups = chordsAt.map((g) => g[0]);
     const endTick = Math.max(...pt.notes.map((n) => n.e || n.s));
     // Mesures : on suit les changements de signature.
     const sigs = mp.sigs.length ? mp.sigs : [{ t: 0, num: 4, den: 4 }];
@@ -2060,10 +2202,12 @@ mesure: 4/4
     const slideInto = new Set();
     const notes = [];
     groups.forEach((n, i) => {
-      const out = convertOne(n, i);
+      const out = convertOne(n, i, true);
       if (out.length && Array.isArray(out[0])) notes.push(...out); else notes.push(out);
+      // Les autres notes de l'accord : bend et vibrato, sans les glissés (réservés à la note du dessus).
+      for (const o of chordsAt[i].slice(1)) notes.push(convertOne(o, i, false));
     });
-    function convertOne(n, i) {
+    function convertOne(n, i, isTop) {
       const next = groups[i + 1];
       const e = Math.min(n.e ?? n.s + Q, next ? next.s : Infinity);
       const start = snap(n.s), dur = Math.max(1 / 48, snap(e) - start);
@@ -2071,14 +2215,14 @@ mesure: 4/4
       const base = bendAt(n.s, n.ch);
       const inBends = pt.bends.filter((b) => b.ch === n.ch && b.t > n.s && b.t < e);
       const inNote = inBends.map((b) => b.v * range(n.ch) - base);
-      let bend = 0, flags = slideInto.has(i) ? 1 : 0;
+      let bend = 0, flags = isTop && slideInto.has(i) ? 1 : 0;
       const peak = inNote.length ? Math.max(...inNote) : 0;
       const r6 = (x) => Math.round(x * 1e6) / 1e6, pitch0 = n.midi + Math.round(base);
       // Un glissé exporté en MIDI devient un pitch bend qui ne démarre qu'en fin de note (un bend, lui,
       // monte dès le début). S'il mène à la note suivante, c'est un glissé vers elle. Sinon c'est un
       // glissé lié : la note d'arrivée n'est pas rejouée, on la recrée.
       const rise = inBends.find((b, k) => inNote[k] > 0.1);
-      if (peak >= 0.75 && rise) {
+      if (isTop && peak >= 0.75 && rise) {
         const top = inBends.find((b, k) => inNote[k] >= peak - 0.1);
         const riseFrac = (rise.t - n.s) / (e - n.s), holdFrac = (e - top.t) / (e - n.s);
         if (riseFrac > 0.4 && next && next.s - e < Q / 8 && Math.abs(n.midi + base + peak - next.midi) < 0.5) {
@@ -2146,7 +2290,8 @@ mesure: 4/4
       title: (score.title || name).trim(),
       tracks: score.tracks.map((t, i) => {
         const b = trackBeats(score, t), ms = b.map((x) => x.n.realValue);
-        return { label: (t.name || "Piste " + (i + 1)).trim(), count: b.length, lo: Math.min(...ms), hi: Math.max(...ms),
+        const all = b.flatMap((x) => x.ns.map((n) => n.realValue));
+        return { label: (t.name || "Piste " + (i + 1)).trim(), count: new Set(b.map((x) => x.start)).size, lo: Math.min(...all), hi: Math.max(...all),
           score: b.length * (/lead|solo/i.test(t.name || "") ? 3 : /guit/i.test(t.name || "") ? 1.5 : 1) * highFactor(ms) };
       }),
       convert: (i) => convertTrack(score, i, name)
